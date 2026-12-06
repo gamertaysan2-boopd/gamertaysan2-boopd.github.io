@@ -66,18 +66,6 @@ function filtrarCategorias(categoria, boton) {
     });
 }
 
-// Ventana Modal para Ver Detalles
-function verDetalles(titulo, precio, descripcion) {
-    document.getElementById("modal-titulo").innerText = titulo;
-    document.getElementById("modal-precio").innerText = precio;
-    document.getElementById("modal-descripcion").innerText = descripcion;
-    document.getElementById("modal").style.display = "flex";
-}
-
-function cerrarModal() {
-    document.getElementById("modal").style.display = "none";
-}
-
 // Envío del formulario de contacto
 function enviarFormulario(e) {
     e.preventDefault();
@@ -97,11 +85,7 @@ document.querySelectorAll("#nav-links a").forEach(enlace => {
     });
 });
 
-// Cerrar el modal al tocar fuera de la ventana
-document.getElementById("modal").addEventListener("click", (e) => {
-    if (e.target.id === "modal") cerrarModal();
-});
-
+// Cerrar el modal de sesión al tocar fuera de la ventana
 document.getElementById("auth-modal").addEventListener("click", (e) => {
     if (e.target.id === "auth-modal") cerrarAuth();
 });
