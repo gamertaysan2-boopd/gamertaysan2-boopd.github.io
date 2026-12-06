@@ -16,6 +16,8 @@ const configurado = !String(firebaseConfig.apiKey).startsWith("TU_");
 let auth = null;
 let db = null;
 let nombrePendiente = null; // nombre escrito en el registro, se guarda al crear el perfil
+let registrando = false;    // true mientras se completa un registro nuevo
+const perfilesEnCurso = {}; // evita crear el mismo perfil dos veces a la vez
 
 if (configurado) {
     const app = initializeApp(firebaseConfig);
@@ -81,6 +83,11 @@ async function cargarPerfil(user) {
     return nuevo;
 }
 
+function obtenerPerfil(user) {
+    if (!perfilesEnCurso[user.uid]) perfilesEnCurso[user.uid] = cargarPerfil(user);
+    return perfilesEnCurso[user.uid];
+}
+
 /* ---------- Estado de sesión ---------- */
 if (configurado) {
     onAuthStateChanged(auth, async (user) => {
@@ -91,18 +98,28 @@ if (configurado) {
         }
         let perfil;
         try {
-            perfil = await cargarPerfil(user);
+            perfil = await obtenerPerfil(user);
         } catch (e) {
             console.error("No se pudo cargar el perfil:", e);
             await signOut(auth);
             abrirAuth("login");
             mostrarMensaje("No se pudo cargar tu perfil. Revisa las reglas de Firestore.");
             return;
+        } finally {
+            delete perfilesEnCurso[user.uid];
         }
         if (perfil.bloqueado) {
             await signOut(auth);
             abrirAuth("login");
             mostrarMensaje("Tu cuenta está suspendida. Contacta a soporte.");
+            return;
+        }
+        // Correo sin verificar: no se deja entrar (salvo mientras termina el registro).
+        if (!user.emailVerified) {
+            if (registrando) return;
+            await signOut(auth);
+            abrirAuth("login");
+            mostrarMensaje("Verifica tu correo para entrar. Revisa tu bandeja (y spam).");
             return;
         }
         window.sesion = {
@@ -196,14 +213,21 @@ window.enviarRegistro = async function (e) {
     mostrarMensaje("");
     ocupado(boton, true, "Crear cuenta");
     nombrePendiente = nombre;
+    registrando = true;
     try {
         const cred = await createUserWithEmailAndPassword(auth, email, clave);
-        sendEmailVerification(cred.user).catch(() => {});
+        await sendEmailVerification(cred.user).catch(() => {});
+        await obtenerPerfil(cred.user).catch(() => {}); // espera a que se guarde el perfil
         e.target.reset();
+        registrando = false;
+        await signOut(auth);
+        abrirAuth("login");
+        mostrarMensaje("Cuenta creada. Te enviamos un correo: verifícalo y luego inicia sesión.", "ok");
     } catch (err) {
         nombrePendiente = null;
         mostrarMensaje(traducirError(err));
     } finally {
+        registrando = false;
         ocupado(boton, false, "Crear cuenta");
     }
 };
