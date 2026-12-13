@@ -1,13 +1,12 @@
-// Sesión, roles, saldo y datos (deporte / liga / auditoria_saldo) con Firebase.
-// Estructura equivalente a base-de-datos/proyecto_deportivo.sql
+// Sesión y roles con Firebase, hecho para las reglas originales de Firestore
+// (users: nombre, email, role, bloqueado, createdAt). El saldo es demo (en memoria).
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
     getAuth, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword,
     signOut, sendEmailVerification, sendPasswordResetEmail, deleteUser
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-    getFirestore, doc, getDoc, getDocs, collection, query, where, updateDoc, setDoc, deleteDoc,
-    writeBatch, runTransaction, serverTimestamp
+    getFirestore, doc, getDoc, getDocs, collection, setDoc, updateDoc, deleteDoc, writeBatch, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 
@@ -16,25 +15,10 @@ const auth = getAuth(app);
 const db = getFirestore(app);
 
 const $ = (id) => document.getElementById(id);
-const SALDO_INICIAL = 50000;
+const SALDO_DEMO = 50000;
 const fmt = (n) => Number(n || 0).toLocaleString("es-CO");
 let registrando = false;
 
-// Datos iniciales (secciones 9 y 10 del SQL)
-const DEPORTES_SQL = [
-    { id: "1", nombre: "Futbol" },
-    { id: "2", nombre: "Voleibol" },
-    { id: "3", nombre: "Baloncesto" }
-];
-const LIGAS_SQL = [
-    { id: "1", idDeporte: 1, nombre: "Liga Colombiana", pais: "Colombia" },
-    { id: "2", idDeporte: 1, nombre: "LaLiga", pais: "España" },
-    { id: "3", idDeporte: 2, nombre: "Liga de Voleibol", pais: "Colombia" },
-    { id: "4", idDeporte: 3, nombre: "NBA", pais: "Estados Unidos" }
-];
-const ID_DEPORTE = { futbol: 1, voleibol: 2, baloncesto: 3 };
-
-// fn_edad del SQL
 function edad(iso) {
     const [y, m, d] = iso.split("-").map(Number);
     const hoy = new Date();
@@ -47,7 +31,7 @@ function edad(iso) {
 function traducirError(err) {
     const c = (err && err.code) || "";
     const t = {
-        "permission-denied": "Las reglas de Firestore no permiten esto. Revisa que pegaste firestore.rules completo y lo publicaste.",
+        "permission-denied": "Las reglas de Firestore no permiten esto.",
         "auth/email-already-in-use": "Ese correo ya tiene una cuenta. Prueba entrar.",
         "auth/invalid-email": "El correo no es válido.",
         "auth/weak-password": "La contraseña es muy débil (mínimo 8, con letras y números).",
@@ -57,8 +41,8 @@ function traducirError(err) {
         "auth/invalid-api-key": "La apiKey de firebase-config.js no es válida.",
         "auth/network-request-failed": "Sin conexión. Revisa tu internet.",
         "auth/too-many-requests": "Demasiados intentos. Espera un momento.",
-        "failed-precondition": "Falta crear la base de datos: Firebase → Firestore Database → Crear base de datos.",
-        "not-found": "Falta crear la base de datos: Firebase → Firestore Database → Crear base de datos.",
+        "failed-precondition": "Falta crear la base de datos en Firebase → Firestore Database.",
+        "not-found": "Falta crear la base de datos en Firebase → Firestore Database.",
         "unavailable": "Firestore no responde. Revisa tu internet."
     };
     return (t[c] || "Ocurrió un error.") + (c ? " [" + c + "]" : "");
@@ -70,9 +54,8 @@ function perfil(uid, d) {
         nombre: d.nombre || "",
         email: d.email || "",
         role: d.role || "usuario",
-        estado: d.estado || (d.bloqueado ? "SUSPENDIDO" : "ACTIVO"),
-        saldo: Number(d.saldo || 0),
-        fechaNacimiento: d.fechaNacimiento || ""
+        bloqueado: d.bloqueado === true,
+        saldo: SALDO_DEMO
     };
 }
 
@@ -100,7 +83,7 @@ function cambiarTab(tab, conservarMensaje) {
     $("auth-titulo").textContent = login ? "Iniciar sesión" : "Crear cuenta";
 }
 
-// ===== Registro (sp_registrar_usuario + trg_usuario_bi + sp_agregar_puntos) =====
+// ===== Registro =====
 async function enviarRegistro(e) {
     e.preventDefault();
     mensaje("");
@@ -108,11 +91,15 @@ async function enviarRegistro(e) {
     const email = $("reg-email").value.trim().toLowerCase();
     const clave = $("reg-clave").value;
     const clave2 = $("reg-clave2").value;
-    const nacimiento = $("reg-nacimiento").value;
 
     if (nombre.length < 2 || nombre.length > 40) return mensaje("El nombre debe tener entre 2 y 40 caracteres.");
-    if (!nacimiento) return mensaje("Indica tu fecha de nacimiento.");
-    if (edad(nacimiento) < 18) return mensaje("El usuario debe ser mayor de 18 años.");
+    const nac = $("reg-nacimiento");
+    if (nac) {
+        if (!nac.value) return mensaje("Indica tu fecha de nacimiento.");
+        if (edad(nac.value) < 18) return mensaje("Debes ser mayor de 18 años.");
+    } else if ($("reg-mayor") && !$("reg-mayor").checked) {
+        return mensaje("Debes confirmar que eres mayor de 18 años.");
+    }
     if (clave.length < 8 || !/[A-Za-z]/.test(clave) || !/[0-9]/.test(clave)) return mensaje("La contraseña debe tener mínimo 8 caracteres, con letras y números.");
     if (clave !== clave2) return mensaje("Las contraseñas no coinciden.");
 
@@ -120,18 +107,11 @@ async function enviarRegistro(e) {
     let cred = null;
     try {
         cred = await createUserWithEmailAndPassword(auth, email, clave);
-        const batch = writeBatch(db);
-        batch.set(doc(db, "users", cred.user.uid), {
-            nombre, email, role: "usuario", estado: "ACTIVO",
-            saldo: SALDO_INICIAL, fechaNacimiento: nacimiento, createdAt: serverTimestamp()
+        await setDoc(doc(db, "users", cred.user.uid), {
+            nombre, email, role: "usuario", bloqueado: false, createdAt: serverTimestamp()
         });
-        batch.set(doc(collection(db, "auditoria_saldo")), {
-            uid: cred.user.uid, porUid: cred.user.uid,
-            saldoAnterior: 0, saldoNuevo: SALDO_INICIAL, fecha: serverTimestamp()
-        });
-        await batch.commit();
         try { await sendEmailVerification(cred.user); } catch (_) {}
-        window.sesion = perfil(cred.user.uid, { nombre, email, role: "usuario", estado: "ACTIVO", saldo: SALDO_INICIAL, fechaNacimiento: nacimiento });
+        window.sesion = perfil(cred.user.uid, { nombre, email, role: "usuario", bloqueado: false });
         registrando = false;
         pintarSesion();
         $("form-registro").reset();
@@ -176,10 +156,10 @@ onAuthStateChanged(auth, async (user) => {
             return mensaje("Tu perfil no existe. Crea la cuenta de nuevo.");
         }
         const p = perfil(user.uid, snap.data());
-        if (p.estado !== "ACTIVO") {
+        if (p.bloqueado) {
             await signOut(auth);
             abrirAuth("login");
-            return mensaje(p.estado === "SUSPENDIDO" ? "Tu cuenta está suspendida." : "Tu cuenta está cerrada.");
+            return mensaje("Tu cuenta está bloqueada.");
         }
         window.sesion = p;
         pintarSesion();
@@ -210,46 +190,31 @@ function pintarSesion() {
     cargarCrud();
 }
 
-// ===== Apostar: descuenta saldo y deja fila en auditoria_saldo =====
+// ===== Apuesta (demo: el saldo vive en memoria) =====
 window.confirmarApuesta = async function (monto) {
     const s = window.sesion;
-    const refUser = doc(db, "users", s.uid);
-    const nuevo = await runTransaction(db, async (tx) => {
-        const snap = await tx.get(refUser);
-        const d = snap.data();
-        const actual = Number(d.saldo || 0);
-        if ((d.estado || "ACTIVO") !== "ACTIVO") throw new Error("cuenta");
-        if (monto > actual) throw new Error("saldo");
-        const n = actual - monto;
-        tx.update(refUser, { saldo: n });
-        tx.set(doc(collection(db, "auditoria_saldo")), {
-            uid: s.uid, porUid: s.uid, saldoAnterior: actual, saldoNuevo: n, fecha: serverTimestamp()
-        });
-        return n;
-    });
-    s.saldo = nuevo;
-    $("saldo-usuario").textContent = fmt(nuevo);
-    return nuevo;
+    if (monto > s.saldo) throw new Error("saldo");
+    s.saldo -= monto;
+    $("saldo-usuario").textContent = fmt(s.saldo);
+    return s.saldo;
 };
 
-// Historial de saldo (auditoria_saldo): toca el saldo en la barra
-async function verHistorial() {
-    const s = window.sesion;
-    if (!s) return;
-    try {
-        const res = await getDocs(query(collection(db, "auditoria_saldo"), where("uid", "==", s.uid)));
-        const filas = res.docs.map((d) => d.data())
-            .sort((a, b) => (b.fecha?.seconds || 0) - (a.fecha?.seconds || 0))
-            .slice(0, 10)
-            .map((r) => {
-                const f = r.fecha ? new Date(r.fecha.seconds * 1000).toLocaleString("es-CO") : "";
-                return `${f}: $${fmt(r.saldoAnterior)} → $${fmt(r.saldoNuevo)}`;
-            });
-        alert(filas.length ? "Últimos movimientos de saldo:\n\n" + filas.join("\n") : "Sin movimientos todavía.");
-    } catch (err) {
-        alert("No se pudo cargar el historial.");
+window.realizarApuesta = async function () {
+    if (!window.sesion) {
+        alert("Inicia sesión para confirmar tu apuesta.");
+        abrirAuth("login");
+        return;
     }
-}
+    const monto = parseFloat($("monto-apuesta").value) || 0;
+    if (typeof cuotaSeleccionada === "undefined" || cuotaSeleccionada === 0) {
+        alert("Por favor, selecciona una cuota primero.");
+        return;
+    }
+    if (monto < 1000) { alert("El monto mínimo para apostar es $1.000."); return; }
+    if (monto > window.sesion.saldo) { alert("Saldo insuficiente."); return; }
+    await window.confirmarApuesta(monto);
+    alert(`¡Apuesta confirmada por $${fmt(monto)} a ${equipoSeleccionado}!`);
+};
 
 // ===== Panel de usuarios =====
 async function cargarUsuarios() {
@@ -265,9 +230,7 @@ async function cargarUsuarios() {
         lista.forEach((u) => cuerpo.appendChild(filaUsuario(u, s)));
         $("stat-total").textContent = lista.length;
         $("stat-staff").textContent = lista.filter((u) => u.role !== "usuario").length;
-        $("stat-bloqueados").textContent = lista.filter((u) => u.estado !== "ACTIVO").length;
-        const seed = $("btn-seed");
-        if (seed) seed.hidden = s.role !== "admin";
+        $("stat-bloqueados").textContent = lista.filter((u) => u.bloqueado).length;
     } catch (err) {
         $("panel-error").textContent = "No se pudo cargar: " + traducirError(err);
     }
@@ -283,17 +246,6 @@ function filaUsuario(u, s) {
     const esAdmin = s.role === "admin";
     const esYo = u.uid === s.uid;
     const tr = document.createElement("tr");
-
-    const tdNombre = celda(u.nombre);
-    if (esAdmin) {
-        const b = document.createElement("button");
-        b.className = "btn-tabla";
-        b.textContent = "✏️";
-        b.title = "Editar nombre";
-        b.style.marginLeft = "8px";
-        b.addEventListener("click", () => cambiarNombre(u));
-        tdNombre.appendChild(b);
-    }
 
     const tdRol = document.createElement("td");
     if (esAdmin && !esYo) {
@@ -314,32 +266,20 @@ function filaUsuario(u, s) {
 
     const tdEstado = document.createElement("td");
     const st = document.createElement("span");
-    st.className = "estado " + (u.estado === "ACTIVO" ? "estado-activo" : "estado-bloqueado");
-    st.textContent = u.estado;
+    st.className = "estado " + (u.bloqueado ? "estado-bloqueado" : "estado-activo");
+    st.textContent = u.bloqueado ? "Bloqueado" : "Activo";
     tdEstado.appendChild(st);
 
-    const tdSaldo = celda("$" + fmt(u.saldo));
     const tdAccion = document.createElement("td");
-
-    const puedeSuspender = !esYo && u.estado !== "CERRADO" && (esAdmin || (s.role === "moderador" && u.role === "usuario"));
-    if (puedeSuspender) {
+    if (!esYo && (esAdmin || (s.role === "moderador" && u.role === "usuario"))) {
         const b = document.createElement("button");
         b.className = "btn-tabla";
-        const suspendido = u.estado === "SUSPENDIDO";
-        b.textContent = suspendido ? "Reactivar" : "Suspender";
-        b.addEventListener("click", () => actualizar(u.uid, { estado: suspendido ? "ACTIVO" : "SUSPENDIDO" }));
-        tdAccion.appendChild(b);
-    }
-    if (esAdmin) {
-        const b = document.createElement("button");
-        b.className = "btn-tabla";
-        b.textContent = "+ Puntos";
-        b.style.marginLeft = "6px";
-        b.addEventListener("click", () => agregarPuntos(u));
+        b.textContent = u.bloqueado ? "Desbloquear" : "Bloquear";
+        b.addEventListener("click", () => actualizar(u.uid, { bloqueado: !u.bloqueado }));
         tdAccion.appendChild(b);
     }
 
-    tr.append(tdNombre, celda(u.email), tdRol, tdEstado, tdSaldo, tdAccion);
+    tr.append(celda(u.nombre), celda(u.email), tdRol, tdEstado, tdAccion);
     return tr;
 }
 
@@ -353,91 +293,17 @@ async function actualizar(uid, cambios) {
     await cargarUsuarios();
 }
 
-async function cambiarNombre(u) {
-    const n = (prompt("Nuevo nombre (2 a 40 caracteres):", u.nombre) || "").trim().slice(0, 40);
-    if (!n || n === u.nombre) return;
-    if (n.length < 2) { $("panel-error").textContent = "El nombre debe tener entre 2 y 40 caracteres."; return; }
-    await actualizar(u.uid, { nombre: n, updatedAt: serverTimestamp() });
-    if (window.sesion && u.uid === window.sesion.uid) {
-        window.sesion.nombre = n;
-        pintarSesion();
-    }
-}
 
-// sp_agregar_puntos del SQL: monto > 0 + fila en auditoria_saldo
-async function agregarPuntos(u) {
-    const monto = Number(prompt("Puntos a agregar a " + u.nombre + ":", "10000"));
-    if (!Number.isFinite(monto) || monto <= 0) {
-        $("panel-error").textContent = "Los puntos deben ser mayores a cero.";
-        return;
-    }
-    $("panel-error").textContent = "";
-    try {
-        const refUser = doc(db, "users", u.uid);
-        await runTransaction(db, async (tx) => {
-            const snap = await tx.get(refUser);
-            const actual = Number(snap.data().saldo || 0);
-            const nuevo = actual + monto;
-            tx.update(refUser, { saldo: nuevo });
-            tx.set(doc(collection(db, "auditoria_saldo")), {
-                uid: u.uid, porUid: window.sesion.uid,
-                saldoAnterior: actual, saldoNuevo: nuevo, fecha: serverTimestamp()
-            });
-        });
-        if (u.uid === window.sesion.uid) {
-            window.sesion.saldo += monto;
-            pintarSesion();
-        }
-    } catch (err) {
-        $("panel-error").textContent = "No se pudo agregar: " + traducirError(err);
-    }
-    await cargarUsuarios();
-}
-
-// Carga deporte y liga del SQL en Firestore (solo admin, una vez)
-async function cargarDatosIniciales() {
-    $("panel-error").textContent = "";
-    try {
-        const batch = writeBatch(db);
-        DEPORTES_SQL.forEach((d) => batch.set(doc(db, "deportes", d.id), { nombre: d.nombre }));
-        LIGAS_SQL.forEach((l) => batch.set(doc(db, "ligas", l.id), { idDeporte: l.idDeporte, nombre: l.nombre, pais: l.pais }));
-        await batch.commit();
-        alert("Deportes y ligas cargados.");
-        pintarLigas();
-    } catch (err) {
-        $("panel-error").textContent = "No se pudo cargar: " + traducirError(err);
-    }
-}
-
-// Ligas del deporte (tabla liga) en la página de detalle
-async function pintarLigas() {
-    const cont = $("lista-ligas");
-    if (!cont) return;
-    const id = ID_DEPORTE[new URLSearchParams(location.search).get("deporte")];
-    if (!id) return;
-    try {
-        const res = await getDocs(query(collection(db, "ligas"), where("idDeporte", "==", id)));
-        cont.replaceChildren();
-        if (res.empty) { cont.textContent = "Ligas: aún no cargadas."; return; }
-        const titulo = document.createElement("strong");
-        titulo.textContent = "Ligas disponibles:";
-        cont.appendChild(titulo);
-        res.docs.forEach((d) => {
-            const l = d.data();
-            const chip = document.createElement("span");
-            chip.className = "liga-chip";
-            chip.textContent = l.nombre + " · " + l.pais;
-            cont.appendChild(chip);
-        });
-    } catch (err) {
-        cont.textContent = "";
-    }
-}
-
-
-// ===== CRUD de deportes y ligas (solo admin) =====
+// ===== CRUD de deportes y ligas (solo admin; requiere las reglas de deportes y ligas) =====
 let deportes = [];
 let ligas = [];
+const DEPORTES_SQL = [{ id: "1", nombre: "Futbol" }, { id: "2", nombre: "Voleibol" }, { id: "3", nombre: "Baloncesto" }];
+const LIGAS_SQL = [
+    { id: "1", idDeporte: 1, nombre: "Liga Colombiana", pais: "Colombia" },
+    { id: "2", idDeporte: 1, nombre: "LaLiga", pais: "España" },
+    { id: "3", idDeporte: 2, nombre: "Liga de Voleibol", pais: "Colombia" },
+    { id: "4", idDeporte: 3, nombre: "NBA", pais: "Estados Unidos" }
+];
 
 function botonTabla(texto, fn) {
     const b = document.createElement("button");
@@ -458,10 +324,8 @@ async function cargarCrud() {
     $("crud-error").textContent = "";
     try {
         const [rd, rl] = await Promise.all([getDocs(collection(db, "deportes")), getDocs(collection(db, "ligas"))]);
-        deportes = rd.docs.map((d) => ({ id: d.id, nombre: d.data().nombre }))
-            .sort((a, b) => Number(a.id) - Number(b.id));
-        ligas = rl.docs.map((d) => ({ id: d.id, ...d.data() }))
-            .sort((a, b) => Number(a.id) - Number(b.id));
+        deportes = rd.docs.map((d) => ({ id: d.id, nombre: d.data().nombre })).sort((a, b) => Number(a.id) - Number(b.id));
+        ligas = rl.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => Number(a.id) - Number(b.id));
         const nom = (id) => (deportes.find((d) => Number(d.id) === Number(id)) || {}).nombre || "?";
 
         const td = $("tabla-deportes");
@@ -492,14 +356,121 @@ async function cargarCrud() {
             sel.appendChild(o);
         });
     } catch (err) {
-        $("crud-error").textContent = "No se pudo cargar: " + traducirError(err);
+        $("crud-error").textContent = "No se pudo cargar: " + traducirError(err) + " (¿pegaste las reglas de deportes y ligas?)";
     }
 }
 
-function siguienteId(lista) {
-    return String(Math.max(0, ...lista.map((x) => Number(x.id) || 0)) + 1);
-}
+const siguienteId = (lista) => String(Math.max(0, ...lista.map((x) => Number(x.id) || 0)) + 1);
 
 async function crudOp(fn) {
     $("crud-error").textContent = "";
-    try { await
+    try { await fn(); } catch (err) { $("crud-error").textContent = "No se pudo guardar: " + traducirError(err); }
+    await cargarCrud();
+}
+
+async function agregarDeporte(e) {
+    e.preventDefault();
+    const nombre = $("dep-nombre").value.trim();
+    if (!nombre) return;
+    if (deportes.some((d) => d.nombre.toLowerCase() === nombre.toLowerCase())) {
+        $("crud-error").textContent = "Ese deporte ya existe.";
+        return;
+    }
+    await crudOp(() => setDoc(doc(db, "deportes", siguienteId(deportes)), { nombre }));
+    $("dep-nombre").value = "";
+}
+
+async function editarDeporte(d) {
+    const nombre = (prompt("Nuevo nombre del deporte:", d.nombre) || "").trim();
+    if (!nombre || nombre === d.nombre) return;
+    await crudOp(() => updateDoc(doc(db, "deportes", d.id), { nombre }));
+}
+
+async function borrarDeporte(d) {
+    if (ligas.some((l) => Number(l.idDeporte) === Number(d.id))) {
+        $("crud-error").textContent = "Primero elimina las ligas de " + d.nombre + ".";
+        return;
+    }
+    if (!confirm("¿Eliminar el deporte " + d.nombre + "?")) return;
+    await crudOp(() => deleteDoc(doc(db, "deportes", d.id)));
+}
+
+async function agregarLiga(e) {
+    e.preventDefault();
+    const nombre = $("liga-nombre").value.trim();
+    const pais = $("liga-pais").value.trim();
+    const idDeporte = Number($("liga-deporte").value);
+    if (!nombre || !pais || !idDeporte) return;
+    if (ligas.some((l) => l.nombre.toLowerCase() === nombre.toLowerCase() && l.pais.toLowerCase() === pais.toLowerCase())) {
+        $("crud-error").textContent = "Esa liga ya existe en ese país.";
+        return;
+    }
+    await crudOp(() => setDoc(doc(db, "ligas", siguienteId(ligas)), { idDeporte, nombre, pais }));
+    $("liga-nombre").value = "";
+    $("liga-pais").value = "";
+}
+
+async function editarLiga(l) {
+    const nombre = (prompt("Nombre de la liga:", l.nombre) || "").trim();
+    if (!nombre) return;
+    const pais = (prompt("País:", l.pais) || "").trim();
+    if (!pais || (nombre === l.nombre && pais === l.pais)) return;
+    await crudOp(() => updateDoc(doc(db, "ligas", l.id), { nombre, pais }));
+}
+
+async function borrarLiga(l) {
+    if (!confirm("¿Eliminar la liga " + l.nombre + "?")) return;
+    await crudOp(() => deleteDoc(doc(db, "ligas", l.id)));
+}
+
+async function cargarDatosIniciales() {
+    await crudOp(async () => {
+        const batch = writeBatch(db);
+        DEPORTES_SQL.forEach((d) => batch.set(doc(db, "deportes", d.id), { nombre: d.nombre }));
+        LIGAS_SQL.forEach((l) => batch.set(doc(db, "ligas", l.id), { idDeporte: l.idDeporte, nombre: l.nombre, pais: l.pais }));
+        await batch.commit();
+    });
+}
+
+// ===== Compatibilidad con el HTML nuevo: quita lo que estas reglas no permiten =====
+(function limpiarHtml() {
+    document.querySelectorAll(".tabla-usuarios thead th").forEach((th) => {
+        if (th.textContent.trim() === "Saldo") th.remove();
+    });
+    ["btn-seed", "crud"].forEach((id) => { const el = $(id); if (el) el.remove(); });
+    const panel = $("panel");
+    if (panel) {
+        const sec = document.createElement("section");
+        sec.id = "crud";
+        sec.className = "container";
+        sec.hidden = true;
+        sec.innerHTML = `
+            <div class="section-header"><h2><i class="fa-solid fa-database"></i> Deportes y ligas</h2></div>
+            <p id="crud-error" class="panel-error"></p>
+            <button type="button" class="btn-tabla" id="btn-seed">Cargar deportes y ligas del SQL</button>
+            <h3 style="margin-top:1rem">Deportes</h3>
+            <form id="form-deporte" style="display:flex;flex-wrap:wrap;gap:8px;margin:0.8rem 0">
+                <input type="text" id="dep-nombre" placeholder="Nombre del deporte" maxlength="40" required style="flex:1 1 140px;padding:0.6rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff">
+                <button type="submit" class="btn-tabla">Agregar</button>
+            </form>
+            <div class="tabla-wrap"><table class="tabla-usuarios">
+                <thead><tr><th>ID</th><th>Nombre</th><th>Acción</th></tr></thead>
+                <tbody id="tabla-deportes"></tbody></table></div>
+            <h3 style="margin-top:1.5rem">Ligas</h3>
+            <form id="form-liga" style="display:flex;flex-wrap:wrap;gap:8px;margin:0.8rem 0">
+                <select id="liga-deporte" required style="flex:1 1 140px;padding:0.6rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff"></select>
+                <input type="text" id="liga-nombre" placeholder="Nombre de la liga" maxlength="80" required style="flex:1 1 140px;padding:0.6rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff">
+                <input type="text" id="liga-pais" placeholder="País" maxlength="60" required style="flex:1 1 140px;padding:0.6rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff">
+                <button type="submit" class="btn-tabla">Agregar</button>
+            </form>
+            <div class="tabla-wrap"><table class="tabla-usuarios">
+                <thead><tr><th>ID</th><th>Deporte</th><th>Liga</th><th>País</th><th>Acción</th></tr></thead>
+                <tbody id="tabla-ligas"></tbody></table></div>`;
+        panel.insertAdjacentElement("afterend", sec);
+        $("form-deporte").addEventListener("submit", agregarDeporte);
+        $("form-liga").addEventListener("submit", agregarLiga);
+        $("btn-seed").addEventListener("click", cargarDatosIniciales);
+    }
+})();
+
+Object.assign(window, {
