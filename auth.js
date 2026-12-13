@@ -1,73 +1,38 @@
-import {
-    doc, getDoc, setDoc, addDoc, getDocs, updateDoc, deleteDoc,
-    collection, query, where, orderBy, serverTimestamp
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+async function cambiarNombre(uid, nuevoNombreRaw, u, inputEl, btnGuardar) {
+    const nuevoNombre = nuevoNombreRaw.trim().slice(0, 40);
+    $("panel-error").textContent = "";
 
-/**
- * CREATE: Crea un documento con ID automático (addDoc) o con un ID específico (setDoc).
- */
-export async function crearDocumento(db, coleccion, datos, idPersonalizado = null) {
-    const payload = {
-        ...datos,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-    };
-
-    if (idPersonalizado) {
-        const ref = doc(db, coleccion, idPersonalizado);
-        await setDoc(ref, payload, { merge: false });
-        return { id: idPersonalizado, ...payload };
+    if (nuevoNombre.length < 2 || nuevoNombre.length > 40) {
+        $("panel-error").textContent = "El nombre debe tener entre 2 y 40 caracteres.";
+        inputEl.focus();
+        return;
     }
 
-    const colRef = collection(db, coleccion);
-    const docRef = await addDoc(colRef, payload);
-    return { id: docRef.id, ...payload };
-}
-
-/**
- * READ: Obtiene un documento por ID o una lista de documentos con orden opcional.
- */
-export async function obtenerDocumentoPorId(db, coleccion, id) {
-    const ref = doc(db, coleccion, id);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    return { id: snap.id, ...snap.data() };
-}
-
-export async function listarDocumentos(db, coleccion, { campoOrden = "createdAt", direccion = "desc", filtro = null } = {}) {
-    const colRef = collection(db, coleccion);
-    const restricciones = [];
-
-    if (filtro && filtro.campo && filtro.operador && filtro.valor !== undefined) {
-        restricciones.push(where(filtro.campo, filtro.operador, filtro.valor));
-    }
-    if (campoOrden) {
-        restricciones.push(orderBy(campoOrden, direccion));
+    if (nuevoNombre === u.nombre) {
+        cargarUsuarios();
+        return;
     }
 
-    const q = restricciones.length > 0 ? query(colRef, ...restricciones) : colRef;
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-}
+    inputEl.disabled = true;
+    if (btnGuardar) btnGuardar.disabled = true;
 
-/**
- * UPDATE: Actualiza campos específicos de un documento existente.
- */
-export async function actualizarDocumento(db, coleccion, id, cambios) {
-    const ref = doc(db, coleccion, id);
-    const payload = {
-        ...cambios,
-        updatedAt: serverTimestamp()
-    };
-    await updateDoc(ref, payload);
-    return { id, ...payload };
-}
+    try {
+        await updateDoc(doc(db, "users", uid), {
+            nombre: nuevoNombre,
+            updatedAt: serverTimestamp()
+        });
+        u.nombre = nuevoNombre;
 
-/**
- * DELETE: Elimina un documento por ID.
- */
-export async function eliminarDocumento(db, coleccion, id) {
-    const ref = doc(db, coleccion, id);
-    await deleteDoc(ref);
-    return id;
+        // Si el admin editó su propio nombre, actualiza también la sesión visible
+        if (window.sesion && uid === window.sesion.uid) {
+            window.sesion.nombre = nuevoNombre;
+            pintarSesion();
+        } else {
+            await cargarUsuarios();
+        }
+    } catch (err) {
+        $("panel-error").textContent = "No se pudo cambiar el nombre: " + traducirError(err);
+        inputEl.disabled = false;
+        if (btnGuardar) btnGuardar.disabled = false;
+    }
 }
