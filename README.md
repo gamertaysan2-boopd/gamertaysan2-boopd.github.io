@@ -9,7 +9,7 @@ Roles: `usuario` (por defecto al registrarse), `moderador` y `admin`.
 |---|---|
 | usuario | Iniciar sesión y confirmar apuestas. |
 | moderador | Ver el panel de usuarios y bloquear/desbloquear a los `usuario`. |
-| admin | Todo lo anterior + cambiar el rol de cualquiera y bloquear a cualquiera (menos a sí mismo). |
+| admin | Todo lo anterior + cambiar el rol de cualquiera y bloquear a cualquiera (menos a sí mismo)+cmabiar nombre y correo de los usuarios. |
 
 Los permisos los aplican las **reglas de Firestore** (`firestore.rules`), no el JavaScript del navegador.
 Ocultar botones en pantalla es solo estética; lo que realmente protege es el servidor.
