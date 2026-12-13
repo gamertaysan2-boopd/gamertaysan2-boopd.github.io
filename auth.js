@@ -1,451 +1,505 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+// Sesión, roles, saldo y datos (deporte / liga / auditoria_saldo) con Firebase.
+// Estructura equivalente a base-de-datos/proyecto_deportivo.sql
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
-    getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
-    signInWithEmailAndPassword, signOut, sendEmailVerification,
-    sendPasswordResetEmail
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+    getAuth, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword,
+    signOut, sendEmailVerification, sendPasswordResetEmail, deleteUser
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-    getFirestore, doc, getDoc, setDoc, getDocs, updateDoc,
-    collection, query, orderBy, serverTimestamp
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+    getFirestore, doc, getDoc, getDocs, collection, query, where, updateDoc, setDoc, deleteDoc,
+    writeBatch, runTransaction, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 
-const ROLES = ["usuario", "moderador", "admin"];
-const configurado = !String(firebaseConfig.apiKey).startsWith("TU_");
-
-let auth = null;
-let db = null;
-let nombrePendiente = null; // nombre escrito en el registro, se guarda al crear el perfil
-let registrando = false;    // true mientras se completa un registro nuevo
-const perfilesEnCurso = {}; // evita crear el mismo perfil dos veces a la vez
-
-if (configurado) {
-    const app = initializeApp(firebaseConfig);
-    auth = getAuth(app);
-    db = getFirestore(app);
-}
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
 
 const $ = (id) => document.getElementById(id);
-const esStaff = () => !!window.sesion && ["admin", "moderador"].includes(window.sesion.role);
-const esAdmin = () => !!window.sesion && window.sesion.role === "admin";
+const SALDO_INICIAL = 50000;
+const fmt = (n) => Number(n || 0).toLocaleString("es-CO");
+let registrando = false;
 
-/* ---------- Mensajes ---------- */
-function mostrarMensaje(texto, tipo = "error") {
-    const caja = $("auth-mensaje");
-    caja.textContent = texto;
-    caja.className = "auth-mensaje " + tipo;
-    caja.hidden = !texto;
+// Datos iniciales (secciones 9 y 10 del SQL)
+const DEPORTES_SQL = [
+    { id: "1", nombre: "Futbol" },
+    { id: "2", nombre: "Voleibol" },
+    { id: "3", nombre: "Baloncesto" }
+];
+const LIGAS_SQL = [
+    { id: "1", idDeporte: 1, nombre: "Liga Colombiana", pais: "Colombia" },
+    { id: "2", idDeporte: 1, nombre: "LaLiga", pais: "España" },
+    { id: "3", idDeporte: 2, nombre: "Liga de Voleibol", pais: "Colombia" },
+    { id: "4", idDeporte: 3, nombre: "NBA", pais: "Estados Unidos" }
+];
+const ID_DEPORTE = { futbol: 1, voleibol: 2, baloncesto: 3 };
+
+// fn_edad del SQL
+function edad(iso) {
+    const [y, m, d] = iso.split("-").map(Number);
+    const hoy = new Date();
+    let e = hoy.getFullYear() - y;
+    const mes = hoy.getMonth() + 1;
+    if (mes < m || (mes === m && hoy.getDate() < d)) e--;
+    return e;
 }
 
-function traducirError(error) {
-    switch (error && error.code) {
-        case "auth/email-already-in-use": return "Ese correo ya está registrado.";
-        case "auth/invalid-email": return "El correo no es válido.";
-        case "auth/weak-password": return "La contraseña es demasiado débil.";
-        case "auth/invalid-credential":
-        case "auth/user-not-found":
-        case "auth/wrong-password": return "Correo o contraseña incorrectos.";
-        case "auth/too-many-requests": return "Demasiados intentos. Espera unos minutos e inténtalo de nuevo.";
-        case "auth/network-request-failed": return "Sin conexión. Revisa tu internet.";
-        case "permission-denied": return "No tienes permiso para hacer esto.";
-        default: return "Ocurrió un error. Inténtalo de nuevo.";
-    }
-}
-
-function exigirConfiguracion() {
-    if (configurado) return true;
-    mostrarMensaje("Falta configurar Firebase: completa firebase-config.js (mira el README).");
-    return false;
-}
-
-function ocupado(boton, estado, textoOriginal) {
-    boton.disabled = estado;
-    if (textoOriginal) boton.textContent = estado ? "Procesando..." : textoOriginal;
-}
-
-/* ---------- Perfil en Firestore ---------- */
-async function cargarPerfil(user) {
-    const ref = doc(db, "users", user.uid);
-    const snap = await getDoc(ref);
-    if (snap.exists()) return snap.data();
-
-    // Primera vez: se crea SIEMPRE como "usuario" (las reglas lo exigen).
-    const nombre = (nombrePendiente || user.displayName || user.email.split("@")[0]).trim().slice(0, 40);
-    const nuevo = {
-        nombre: nombre.length >= 2 ? nombre : "Usuario",
-        email: user.email,
-        role: "usuario",
-        bloqueado: false,
-        createdAt: serverTimestamp()
+function traducirError(err) {
+    const c = (err && err.code) || "";
+    const t = {
+        "permission-denied": "Las reglas de Firestore no permiten esto. Revisa que pegaste firestore.rules completo y lo publicaste.",
+        "auth/email-already-in-use": "Ese correo ya tiene una cuenta. Prueba entrar.",
+        "auth/invalid-email": "El correo no es válido.",
+        "auth/weak-password": "La contraseña es muy débil (mínimo 8, con letras y números).",
+        "auth/operation-not-allowed": "Falta activar Correo/contraseña en Firebase → Authentication → Método de acceso.",
+        "auth/unauthorized-domain": "Falta agregar tu dominio en Firebase → Authentication → Configuración → Dominios autorizados.",
+        "auth/configuration-not-found": "Firebase Authentication no está iniciado: entra a Authentication y pulsa Comenzar.",
+        "auth/invalid-api-key": "La apiKey de firebase-config.js no es válida.",
+        "auth/network-request-failed": "Sin conexión. Revisa tu internet.",
+        "auth/too-many-requests": "Demasiados intentos. Espera un momento.",
+        "failed-precondition": "Falta crear la base de datos: Firebase → Firestore Database → Crear base de datos.",
+        "not-found": "Falta crear la base de datos: Firebase → Firestore Database → Crear base de datos.",
+        "unavailable": "Firestore no responde. Revisa tu internet."
     };
-    await setDoc(ref, nuevo);
-    nombrePendiente = null;
-    return nuevo;
+    return (t[c] || "Ocurrió un error.") + (c ? " [" + c + "]" : "");
 }
 
-function obtenerPerfil(user) {
-    if (!perfilesEnCurso[user.uid]) perfilesEnCurso[user.uid] = cargarPerfil(user);
-    return perfilesEnCurso[user.uid];
+function perfil(uid, d) {
+    return {
+        uid,
+        nombre: d.nombre || "",
+        email: d.email || "",
+        role: d.role || "usuario",
+        estado: d.estado || (d.bloqueado ? "SUSPENDIDO" : "ACTIVO"),
+        saldo: Number(d.saldo || 0),
+        fechaNacimiento: d.fechaNacimiento || ""
+    };
 }
 
-/* ---------- Estado de sesión ---------- */
-if (configurado) {
-    onAuthStateChanged(auth, async (user) => {
-        if (!user) {
-            window.sesion = null;
-            pintarSesion();
-            return;
-        }
-        let perfil;
-        try {
-            perfil = await obtenerPerfil(user);
-        } catch (e) {
-            console.error("No se pudo cargar el perfil:", e);
-            await signOut(auth);
-            abrirAuth("login");
-            mostrarMensaje("No se pudo cargar tu perfil. Revisa las reglas de Firestore.");
-            return;
-        } finally {
-            delete perfilesEnCurso[user.uid];
-        }
-        if (perfil.bloqueado) {
-            await signOut(auth);
-            abrirAuth("login");
-            mostrarMensaje("Tu cuenta está suspendida. Contacta a soporte.");
-            return;
-        }
-        // Correo sin verificar: no se deja entrar (salvo mientras termina el registro).
-        if (!user.emailVerified) {
-            if (registrando) return;
-            await signOut(auth);
-            abrirAuth("login");
-            mostrarMensaje("Verifica tu correo para entrar. Revisa tu bandeja (y spam).");
-            return;
-        }
-        window.sesion = {
-            uid: user.uid,
-            email: user.email,
-            nombre: perfil.nombre,
-            role: ROLES.includes(perfil.role) ? perfil.role : "usuario"
-        };
-        pintarSesion();
-    });
+// ===== Modal =====
+function mensaje(texto, tipo) {
+    const el = $("auth-mensaje");
+    if (!texto) { el.hidden = true; el.textContent = ""; return; }
+    el.textContent = texto;
+    el.className = "auth-mensaje " + (tipo || "error");
+    el.hidden = false;
 }
-
-function pintarSesion() {
-    const s = window.sesion;
-    // Algunos elementos (p. ej. el panel) solo existen en el inicio: se comprueba antes de usarlos.
-    const ocultar = (id, valor) => { const el = $(id); if (el) el.hidden = valor; };
-
-    ocultar("btn-ingresar", !!s);
-    ocultar("user-chip", !s);
-    ocultar("btn-salir", !s);
-    ocultar("saldo-badge", !s);
-    ocultar("nav-panel", !esStaff());
-    ocultar("panel", !esStaff());
-
-    if (s) {
-        $("user-nombre").textContent = s.nombre;
-        const rol = $("user-rol");
-        rol.textContent = s.role;
-        rol.className = "rol-badge rol-" + s.role;
-        cerrarAuth();
-        if (esStaff() && $("tabla-usuarios")) cargarUsuarios();
-    }
-}
-
-/* ---------- Modal de sesión ---------- */
-window.abrirAuth = function (tab = "login") {
-    cambiarTab(tab);
+function abrirAuth(tab, conservarMensaje) {
+    if (!conservarMensaje) mensaje("");
+    cambiarTab(tab || "login", true);
     $("auth-modal").style.display = "flex";
-};
-
-window.cerrarAuth = function () {
-    $("auth-modal").style.display = "none";
-    mostrarMensaje("");
-};
-
-window.cambiarTab = function (tab) {
+}
+function cerrarAuth() { $("auth-modal").style.display = "none"; }
+function cambiarTab(tab, conservarMensaje) {
     const login = tab === "login";
+    if (!conservarMensaje) mensaje("");
     $("form-login").hidden = !login;
     $("form-registro").hidden = login;
     $("tab-login").classList.toggle("active", login);
     $("tab-registro").classList.toggle("active", !login);
     $("auth-titulo").textContent = login ? "Iniciar sesión" : "Crear cuenta";
-    mostrarMensaje("");
-};
+}
 
-/* ---------- Login / Registro / Salir ---------- */
-window.enviarLogin = async function (e) {
+// ===== Registro (sp_registrar_usuario + trg_usuario_bi + sp_agregar_puntos) =====
+async function enviarRegistro(e) {
     e.preventDefault();
-    if (!exigirConfiguracion()) return;
-    const boton = e.submitter || e.target.querySelector("button[type=submit]");
-    const email = $("login-email").value.trim();
-    const clave = $("login-clave").value;
-    mostrarMensaje("");
-    ocupado(boton, true, "Entrar");
-    try {
-        await signInWithEmailAndPassword(auth, email, clave);
-        e.target.reset();
-    } catch (err) {
-        mostrarMensaje(traducirError(err));
-    } finally {
-        ocupado(boton, false, "Entrar");
-    }
-};
-
-window.enviarRegistro = async function (e) {
-    e.preventDefault();
-    if (!exigirConfiguracion()) return;
-    const boton = e.submitter || e.target.querySelector("button[type=submit]");
+    mensaje("");
     const nombre = $("reg-nombre").value.trim();
-    const email = $("reg-email").value.trim();
+    const email = $("reg-email").value.trim().toLowerCase();
     const clave = $("reg-clave").value;
     const clave2 = $("reg-clave2").value;
+    const nacimiento = $("reg-nacimiento").value;
 
-    if (nombre.length < 2 || nombre.length > 40) return mostrarMensaje("El nombre debe tener entre 2 y 40 caracteres.");
-    if (clave.length < 8 || !/[A-Za-z]/.test(clave) || !/\d/.test(clave)) {
-        return mostrarMensaje("La contraseña debe tener mínimo 8 caracteres, con letras y números.");
-    }
-    if (clave !== clave2) return mostrarMensaje("Las contraseñas no coinciden.");
-    if (!$("reg-mayor").checked) return mostrarMensaje("Debes confirmar que eres mayor de 18 años.");
+    if (nombre.length < 2 || nombre.length > 40) return mensaje("El nombre debe tener entre 2 y 40 caracteres.");
+    if (!nacimiento) return mensaje("Indica tu fecha de nacimiento.");
+    if (edad(nacimiento) < 18) return mensaje("El usuario debe ser mayor de 18 años.");
+    if (clave.length < 8 || !/[A-Za-z]/.test(clave) || !/[0-9]/.test(clave)) return mensaje("La contraseña debe tener mínimo 8 caracteres, con letras y números.");
+    if (clave !== clave2) return mensaje("Las contraseñas no coinciden.");
 
-    mostrarMensaje("");
-    ocupado(boton, true, "Crear cuenta");
-    nombrePendiente = nombre;
     registrando = true;
+    let cred = null;
     try {
-        const cred = await createUserWithEmailAndPassword(auth, email, clave);
-        await sendEmailVerification(cred.user).catch(() => {});
-        await obtenerPerfil(cred.user).catch(() => {}); // espera a que se guarde el perfil
-        e.target.reset();
-        registrando = false;
-        await signOut(auth);
-        abrirAuth("login");
-        mostrarMensaje("Cuenta creada. Te enviamos un correo: verifícalo y luego inicia sesión.", "ok");
-    } catch (err) {
-        nombrePendiente = null;
-        mostrarMensaje(traducirError(err));
-    } finally {
-        registrando = false;
-        ocupado(boton, false, "Crear cuenta");
-    }
-};
-
-window.recuperarClave = async function () {
-    if (!exigirConfiguracion()) return;
-    const email = $("login-email").value.trim();
-    if (!email) return mostrarMensaje("Escribe tu correo arriba y vuelve a pulsar el enlace.");
-    try {
-        await sendPasswordResetEmail(auth, email);
-    } catch (err) {
-        if (err.code === "auth/invalid-email" || err.code === "auth/network-request-failed") {
-            return mostrarMensaje(traducirError(err));
-        }
-    }
-    // Mismo mensaje exista o no el correo (evita revelar qué correos están registrados).
-    mostrarMensaje("Si el correo está registrado, te enviamos un enlace para restablecer la contraseña.", "ok");
-};
-
-window.cerrarSesion = async function () {
-    if (auth) await signOut(auth);
-};
-
-/* ---------- Panel (admin / moderador) ---------- */
-async function cargarUsuarios() {
-    const tbody = $("tabla-usuarios");
-    try {
-        const snap = await getDocs(query(collection(db, "users"), orderBy("createdAt", "desc")));
-        tbody.replaceChildren();
-        const total = { usuarios: 0, staff: 0, bloqueados: 0 };
-        snap.forEach((d) => {
-            const u = d.data();
-            total.usuarios++;
-            if (u.role !== "usuario") total.staff++;
-            if (u.bloqueado) total.bloqueados++;
-            tbody.appendChild(filaUsuario(d.id, u));
+        cred = await createUserWithEmailAndPassword(auth, email, clave);
+        const batch = writeBatch(db);
+        batch.set(doc(db, "users", cred.user.uid), {
+            nombre, email, role: "usuario", estado: "ACTIVO",
+            saldo: SALDO_INICIAL, fechaNacimiento: nacimiento, createdAt: serverTimestamp()
         });
-        $("stat-total").textContent = total.usuarios;
-        $("stat-staff").textContent = total.staff;
-        $("stat-bloqueados").textContent = total.bloqueados;
+        batch.set(doc(collection(db, "auditoria_saldo")), {
+            uid: cred.user.uid, porUid: cred.user.uid,
+            saldoAnterior: 0, saldoNuevo: SALDO_INICIAL, fecha: serverTimestamp()
+        });
+        await batch.commit();
+        try { await sendEmailVerification(cred.user); } catch (_) {}
+        window.sesion = perfil(cred.user.uid, { nombre, email, role: "usuario", estado: "ACTIVO", saldo: SALDO_INICIAL, fechaNacimiento: nacimiento });
+        registrando = false;
+        pintarSesion();
+        $("form-registro").reset();
+        cerrarAuth();
     } catch (err) {
-        console.error(err);
-        tbody.replaceChildren();
-        $("panel-error").textContent = "No se pudo cargar la lista: " + traducirError(err);
+        registrando = false;
+        if (cred) { try { await deleteUser(cred.user); } catch (_) {} }
+        mensaje(traducirError(err));
+    }
+}
+
+// ===== Login =====
+async function enviarLogin(e) {
+    e.preventDefault();
+    mensaje("");
+    try {
+        await signInWithEmailAndPassword(auth, $("login-email").value.trim().toLowerCase(), $("login-clave").value);
+        $("form-login").reset();
+        cerrarAuth();
+    } catch (err) {
+        mensaje(err.code === "auth/network-request-failed" ? traducirError(err) : "Correo o contraseña incorrectos.");
+    }
+}
+
+async function recuperarClave() {
+    const email = $("login-email").value.trim().toLowerCase();
+    if (!email) return mensaje("Escribe tu correo arriba y vuelve a pulsar.");
+    try { await sendPasswordResetEmail(auth, email); } catch (_) {}
+    mensaje("Si el correo existe, te enviamos un enlace para restablecer la contraseña.", "ok");
+}
+
+async function cerrarSesion() { await signOut(auth); }
+
+onAuthStateChanged(auth, async (user) => {
+    if (registrando) return;
+    if (!user) { window.sesion = null; pintarSesion(); return; }
+    try {
+        const snap = await getDoc(doc(db, "users", user.uid));
+        if (!snap.exists()) {
+            await signOut(auth);
+            abrirAuth("login");
+            return mensaje("Tu perfil no existe. Crea la cuenta de nuevo.");
+        }
+        const p = perfil(user.uid, snap.data());
+        if (p.estado !== "ACTIVO") {
+            await signOut(auth);
+            abrirAuth("login");
+            return mensaje(p.estado === "SUSPENDIDO" ? "Tu cuenta está suspendida." : "Tu cuenta está cerrada.");
+        }
+        window.sesion = p;
+        pintarSesion();
+    } catch (err) {
+        window.sesion = null;
+        pintarSesion();
+    }
+});
+
+function pintarSesion() {
+    const s = window.sesion;
+    $("btn-ingresar").hidden = !!s;
+    $("btn-salir").hidden = !s;
+    $("user-chip").hidden = !s;
+    $("saldo-badge").hidden = !s;
+    const staff = !!s && (s.role === "admin" || s.role === "moderador");
+    $("nav-panel").hidden = !staff;
+    const panel = $("panel");
+    if (panel) panel.hidden = !staff;
+    if (s) {
+        $("user-nombre").textContent = s.nombre;
+        const rol = $("user-rol");
+        rol.textContent = s.role;
+        rol.className = "rol-badge rol-" + s.role;
+        $("saldo-usuario").textContent = fmt(s.saldo);
+    }
+    if (staff && panel) cargarUsuarios();
+    cargarCrud();
+}
+
+// ===== Apostar: descuenta saldo y deja fila en auditoria_saldo =====
+window.confirmarApuesta = async function (monto) {
+    const s = window.sesion;
+    const refUser = doc(db, "users", s.uid);
+    const nuevo = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(refUser);
+        const d = snap.data();
+        const actual = Number(d.saldo || 0);
+        if ((d.estado || "ACTIVO") !== "ACTIVO") throw new Error("cuenta");
+        if (monto > actual) throw new Error("saldo");
+        const n = actual - monto;
+        tx.update(refUser, { saldo: n });
+        tx.set(doc(collection(db, "auditoria_saldo")), {
+            uid: s.uid, porUid: s.uid, saldoAnterior: actual, saldoNuevo: n, fecha: serverTimestamp()
+        });
+        return n;
+    });
+    s.saldo = nuevo;
+    $("saldo-usuario").textContent = fmt(nuevo);
+    return nuevo;
+};
+
+// Historial de saldo (auditoria_saldo): toca el saldo en la barra
+async function verHistorial() {
+    const s = window.sesion;
+    if (!s) return;
+    try {
+        const res = await getDocs(query(collection(db, "auditoria_saldo"), where("uid", "==", s.uid)));
+        const filas = res.docs.map((d) => d.data())
+            .sort((a, b) => (b.fecha?.seconds || 0) - (a.fecha?.seconds || 0))
+            .slice(0, 10)
+            .map((r) => {
+                const f = r.fecha ? new Date(r.fecha.seconds * 1000).toLocaleString("es-CO") : "";
+                return `${f}: $${fmt(r.saldoAnterior)} → $${fmt(r.saldoNuevo)}`;
+            });
+        alert(filas.length ? "Últimos movimientos de saldo:\n\n" + filas.join("\n") : "Sin movimientos todavía.");
+    } catch (err) {
+        alert("No se pudo cargar el historial.");
+    }
+}
+
+// ===== Panel de usuarios =====
+async function cargarUsuarios() {
+    const s = window.sesion;
+    const cuerpo = $("tabla-usuarios");
+    if (!s || !cuerpo) return;
+    $("panel-error").textContent = "";
+    try {
+        const res = await getDocs(collection(db, "users"));
+        const lista = res.docs.map((d) => perfil(d.id, d.data()))
+            .sort((a, b) => a.nombre.localeCompare(b.nombre));
+        cuerpo.replaceChildren();
+        lista.forEach((u) => cuerpo.appendChild(filaUsuario(u, s)));
+        $("stat-total").textContent = lista.length;
+        $("stat-staff").textContent = lista.filter((u) => u.role !== "usuario").length;
+        $("stat-bloqueados").textContent = lista.filter((u) => u.estado !== "ACTIVO").length;
+        const seed = $("btn-seed");
+        if (seed) seed.hidden = s.role !== "admin";
+    } catch (err) {
+        $("panel-error").textContent = "No se pudo cargar: " + traducirError(err);
     }
 }
 
 function celda(texto) {
     const td = document.createElement("td");
-    td.textContent = texto; // textContent: los datos del usuario nunca se interpretan como HTML
+    td.textContent = texto;
     return td;
 }
 
-function filaUsuario(uid, u) {
+function filaUsuario(u, s) {
+    const esAdmin = s.role === "admin";
+    const esYo = u.uid === s.uid;
     const tr = document.createElement("tr");
-    const soyYo = window.sesion && uid === window.sesion.uid;
 
-    let inputNombre = null;
-    let inputEmail = null;
-
-    // 1. NOMBRE: editable si es admin
-    const tdNombre = document.createElement("td");
-    if (esAdmin()) {
-        inputNombre = document.createElement("input");
-        inputNombre.type = "text";
-        inputNombre.value = u.nombre || "";
-        inputNombre.maxLength = 40;
-        inputNombre.className = "input-tabla";
-        tdNombre.appendChild(inputNombre);
-        if (soyYo) {
-            const tag = document.createElement("span");
-            tag.textContent = " (tú)";
-            tdNombre.appendChild(tag);
-        }
-    } else {
-        tdNombre.textContent = (u.nombre || "") + (soyYo ? " (tú)" : "");
+    const tdNombre = celda(u.nombre);
+    if (esAdmin) {
+        const b = document.createElement("button");
+        b.className = "btn-tabla";
+        b.textContent = "✏️";
+        b.title = "Editar nombre";
+        b.style.marginLeft = "8px";
+        b.addEventListener("click", () => cambiarNombre(u));
+        tdNombre.appendChild(b);
     }
-    tr.appendChild(tdNombre);
 
-    // 2. CORREO: editable si es admin
-    const tdCorreo = document.createElement("td");
-    if (esAdmin()) {
-        inputEmail = document.createElement("input");
-        inputEmail.type = "email";
-        inputEmail.value = u.email || "";
-        inputEmail.className = "input-tabla";
-        tdCorreo.appendChild(inputEmail);
-    } else {
-        tdCorreo.textContent = u.email || "";
-    }
-    tr.appendChild(tdCorreo);
-
-    // 3. ROL: el admin puede cambiarlo; el moderador solo lo ve.
     const tdRol = document.createElement("td");
-    if (esAdmin() && !soyYo) {
+    if (esAdmin && !esYo) {
         const sel = document.createElement("select");
-        ROLES.forEach((r) => {
-            const op = document.createElement("option");
-            op.value = r;
-            op.textContent = r;
-            op.selected = r === u.role;
-            sel.appendChild(op);
+        ["usuario", "moderador", "admin"].forEach((r) => {
+            const o = document.createElement("option");
+            o.value = r; o.textContent = r; o.selected = r === u.role;
+            sel.appendChild(o);
         });
-        sel.addEventListener("change", () => cambiarRol(uid, sel, u));
+        sel.addEventListener("change", () => actualizar(u.uid, { role: sel.value }));
         tdRol.appendChild(sel);
     } else {
-        const b = document.createElement("span");
-        b.className = "rol-badge rol-" + u.role;
-        b.textContent = u.role;
-        tdRol.appendChild(b);
+        const span = document.createElement("span");
+        span.className = "rol-badge rol-" + u.role;
+        span.textContent = u.role;
+        tdRol.appendChild(span);
     }
-    tr.appendChild(tdRol);
 
-    // 4. ESTADO
     const tdEstado = document.createElement("td");
-    const est = document.createElement("span");
-    est.className = u.bloqueado ? "estado estado-bloqueado" : "estado estado-activo";
-    est.textContent = u.bloqueado ? "Bloqueado" : "Activo";
-    tdEstado.appendChild(est);
-    tr.appendChild(tdEstado);
+    const st = document.createElement("span");
+    st.className = "estado " + (u.estado === "ACTIVO" ? "estado-activo" : "estado-bloqueado");
+    st.textContent = u.estado;
+    tdEstado.appendChild(st);
 
-    // 5. ACCIÓN: Guardar cambios si es admin + Bloquear/Desbloquear
-    const tdAcc = document.createElement("td");
-    if (esAdmin()) {
-        const btnGuardar = document.createElement("button");
-        btnGuardar.type = "button";
-        btnGuardar.className = "btn-tabla";
-        btnGuardar.textContent = "Guardar";
-        btnGuardar.addEventListener("click", () =>
-            guardarUsuarioAdmin(uid, u, inputNombre, inputEmail, btnGuardar)
-        );
-        tdAcc.appendChild(btnGuardar);
+    const tdSaldo = celda("$" + fmt(u.saldo));
+    const tdAccion = document.createElement("td");
+
+    const puedeSuspender = !esYo && u.estado !== "CERRADO" && (esAdmin || (s.role === "moderador" && u.role === "usuario"));
+    if (puedeSuspender) {
+        const b = document.createElement("button");
+        b.className = "btn-tabla";
+        const suspendido = u.estado === "SUSPENDIDO";
+        b.textContent = suspendido ? "Reactivar" : "Suspender";
+        b.addEventListener("click", () => actualizar(u.uid, { estado: suspendido ? "ACTIVO" : "SUSPENDIDO" }));
+        tdAccion.appendChild(b);
+    }
+    if (esAdmin) {
+        const b = document.createElement("button");
+        b.className = "btn-tabla";
+        b.textContent = "+ Puntos";
+        b.style.marginLeft = "6px";
+        b.addEventListener("click", () => agregarPuntos(u));
+        tdAccion.appendChild(b);
     }
 
-    const puedeBloquear = !soyYo && (esAdmin() || u.role === "usuario");
-    if (puedeBloquear) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn-tabla";
-        btn.textContent = u.bloqueado ? "Desbloquear" : "Bloquear";
-        btn.addEventListener("click", () => alternarBloqueo(uid, u, btn));
-        tdAcc.appendChild(btn);
-    }
-    tr.appendChild(tdAcc);
+    tr.append(tdNombre, celda(u.email), tdRol, tdEstado, tdSaldo, tdAccion);
     return tr;
 }
 
-async function cambiarRol(uid, select, u) {
-    const nuevo = select.value;
-    select.disabled = true;
+async function actualizar(uid, cambios) {
     $("panel-error").textContent = "";
     try {
-        await updateDoc(doc(db, "users", uid), { role: nuevo });
-        u.role = nuevo;
-        cargarUsuarios();
-    } catch (err) {
-        select.value = u.role; // revierte si las reglas lo rechazan
-        $("panel-error").textContent = "No se pudo cambiar el rol: " + traducirError(err);
-        select.disabled = false;
-    }
-}
-
-async function alternarBloqueo(uid, u, boton) {
-    boton.disabled = true;
-    $("panel-error").textContent = "";
-    try {
-        await updateDoc(doc(db, "users", uid), { bloqueado: !u.bloqueado });
-        cargarUsuarios();
+        await updateDoc(doc(db, "users", uid), cambios);
     } catch (err) {
         $("panel-error").textContent = "No se pudo actualizar: " + traducirError(err);
-        boton.disabled = false;
+    }
+    await cargarUsuarios();
+}
+
+async function cambiarNombre(u) {
+    const n = (prompt("Nuevo nombre (2 a 40 caracteres):", u.nombre) || "").trim().slice(0, 40);
+    if (!n || n === u.nombre) return;
+    if (n.length < 2) { $("panel-error").textContent = "El nombre debe tener entre 2 y 40 caracteres."; return; }
+    await actualizar(u.uid, { nombre: n, updatedAt: serverTimestamp() });
+    if (window.sesion && u.uid === window.sesion.uid) {
+        window.sesion.nombre = n;
+        pintarSesion();
     }
 }
 
-async function guardarUsuarioAdmin(uid, u, inputNombre, inputEmail, btnGuardar) {
-    const nuevoNombre = inputNombre.value.trim().slice(0, 40);
-    const nuevoEmail = inputEmail.value.trim();
+// sp_agregar_puntos del SQL: monto > 0 + fila en auditoria_saldo
+async function agregarPuntos(u) {
+    const monto = Number(prompt("Puntos a agregar a " + u.nombre + ":", "10000"));
+    if (!Number.isFinite(monto) || monto <= 0) {
+        $("panel-error").textContent = "Los puntos deben ser mayores a cero.";
+        return;
+    }
     $("panel-error").textContent = "";
-
-    if (nuevoNombre.length < 2 || nuevoNombre.length > 40) {
-        $("panel-error").textContent = "El nombre debe tener entre 2 y 40 caracteres.";
-        inputNombre.focus();
-        return;
-    }
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nuevoEmail)) {
-        $("panel-error").textContent = "El correo no tiene un formato válido.";
-        inputEmail.focus();
-        return;
-    }
-
-    if (nuevoNombre === u.nombre && nuevoEmail === u.email) {
-        return;
-    }
-
-    inputNombre.disabled = true;
-    inputEmail.disabled = true;
-    if (btnGuardar) btnGuardar.disabled = true;
-
     try {
-        await updateDoc(doc(db, "users", uid), {
-            nombre: nuevoNombre,
-            email: nuevoEmail,
-            updatedAt: serverTimestamp()
+        const refUser = doc(db, "users", u.uid);
+        await runTransaction(db, async (tx) => {
+            const snap = await tx.get(refUser);
+            const actual = Number(snap.data().saldo || 0);
+            const nuevo = actual + monto;
+            tx.update(refUser, { saldo: nuevo });
+            tx.set(doc(collection(db, "auditoria_saldo")), {
+                uid: u.uid, porUid: window.sesion.uid,
+                saldoAnterior: actual, saldoNuevo: nuevo, fecha: serverTimestamp()
+            });
         });
-        u.nombre = nuevoNombre;
-        u.email = nuevoEmail;
-
-        if (window.sesion && uid === window.sesion.uid) {
-            window.sesion.nombre = nuevoNombre;
-            window.sesion.email = nuevoEmail;
+        if (u.uid === window.sesion.uid) {
+            window.sesion.saldo += monto;
             pintarSesion();
         }
-        await cargarUsuarios();
     } catch (err) {
-        $("panel-error").textContent = "No se pudieron guardar los cambios: " + traducirError(err);
-        inputNombre.disabled = false;
-        inputEmail.disabled = false;
-        if (btnGuardar) btnGuardar.disabled = false;
+        $("panel-error").textContent = "No se pudo agregar: " + traducirError(err);
+    }
+    await cargarUsuarios();
+}
+
+// Carga deporte y liga del SQL en Firestore (solo admin, una vez)
+async function cargarDatosIniciales() {
+    $("panel-error").textContent = "";
+    try {
+        const batch = writeBatch(db);
+        DEPORTES_SQL.forEach((d) => batch.set(doc(db, "deportes", d.id), { nombre: d.nombre }));
+        LIGAS_SQL.forEach((l) => batch.set(doc(db, "ligas", l.id), { idDeporte: l.idDeporte, nombre: l.nombre, pais: l.pais }));
+        await batch.commit();
+        alert("Deportes y ligas cargados.");
+        pintarLigas();
+    } catch (err) {
+        $("panel-error").textContent = "No se pudo cargar: " + traducirError(err);
     }
 }
+
+// Ligas del deporte (tabla liga) en la página de detalle
+async function pintarLigas() {
+    const cont = $("lista-ligas");
+    if (!cont) return;
+    const id = ID_DEPORTE[new URLSearchParams(location.search).get("deporte")];
+    if (!id) return;
+    try {
+        const res = await getDocs(query(collection(db, "ligas"), where("idDeporte", "==", id)));
+        cont.replaceChildren();
+        if (res.empty) { cont.textContent = "Ligas: aún no cargadas."; return; }
+        const titulo = document.createElement("strong");
+        titulo.textContent = "Ligas disponibles:";
+        cont.appendChild(titulo);
+        res.docs.forEach((d) => {
+            const l = d.data();
+            const chip = document.createElement("span");
+            chip.className = "liga-chip";
+            chip.textContent = l.nombre + " · " + l.pais;
+            cont.appendChild(chip);
+        });
+    } catch (err) {
+        cont.textContent = "";
+    }
+}
+
+
+// ===== CRUD de deportes y ligas (solo admin) =====
+let deportes = [];
+let ligas = [];
+
+function botonTabla(texto, fn) {
+    const b = document.createElement("button");
+    b.className = "btn-tabla";
+    b.textContent = texto;
+    b.style.marginRight = "6px";
+    b.addEventListener("click", fn);
+    return b;
+}
+
+async function cargarCrud() {
+    const sec = $("crud");
+    if (!sec) return;
+    const s = window.sesion;
+    const admin = !!s && s.role === "admin";
+    sec.hidden = !admin;
+    if (!admin) return;
+    $("crud-error").textContent = "";
+    try {
+        const [rd, rl] = await Promise.all([getDocs(collection(db, "deportes")), getDocs(collection(db, "ligas"))]);
+        deportes = rd.docs.map((d) => ({ id: d.id, nombre: d.data().nombre }))
+            .sort((a, b) => Number(a.id) - Number(b.id));
+        ligas = rl.docs.map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => Number(a.id) - Number(b.id));
+        const nom = (id) => (deportes.find((d) => Number(d.id) === Number(id)) || {}).nombre || "?";
+
+        const td = $("tabla-deportes");
+        td.replaceChildren();
+        deportes.forEach((d) => {
+            const tr = document.createElement("tr");
+            const acc = document.createElement("td");
+            acc.append(botonTabla("Editar", () => editarDeporte(d)), botonTabla("Eliminar", () => borrarDeporte(d)));
+            tr.append(celda(d.id), celda(d.nombre), acc);
+            td.appendChild(tr);
+        });
+
+        const tl = $("tabla-ligas");
+        tl.replaceChildren();
+        ligas.forEach((l) => {
+            const tr = document.createElement("tr");
+            const acc = document.createElement("td");
+            acc.append(botonTabla("Editar", () => editarLiga(l)), botonTabla("Eliminar", () => borrarLiga(l)));
+            tr.append(celda(l.id), celda(nom(l.idDeporte)), celda(l.nombre), celda(l.pais), acc);
+            tl.appendChild(tr);
+        });
+
+        const sel = $("liga-deporte");
+        sel.replaceChildren();
+        deportes.forEach((d) => {
+            const o = document.createElement("option");
+            o.value = d.id; o.textContent = d.nombre;
+            sel.appendChild(o);
+        });
+    } catch (err) {
+        $("crud-error").textContent = "No se pudo cargar: " + traducirError(err);
+    }
+}
+
+function siguienteId(lista) {
+    return String(Math.max(0, ...lista.map((x) => Number(x.id) || 0)) + 1);
+}
+
+async function crudOp(fn) {
+    $("crud-error").textContent = "";
+    try { await
