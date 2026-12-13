@@ -474,3 +474,4 @@ async function cargarDatosIniciales() {
 })();
 
 Object.assign(window, {
+  
